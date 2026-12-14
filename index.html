@@ -1,0 +1,2201 @@
+"""
+IB ME - Fuller Spiral Christmas Tree
+
+A Python/Tkinter recreation inspired by the user's reference video:
+- a Christmas tree formed from thousands of icy particles
+- a detailed, glowing five-point star
+- the entered name revealed in a clean, standard font
+- falling snow, layered snow hills, and a small snowman
+- optional portrait photos placed around the tree
+- festive fairy lights, gentle fireworks, custom greeting, and background music
+
+Requirements:
+    Python 3.10+ with tkinter (normally included with Python)
+    Pillow is optional and only needed for JPG/JPEG photo selection:
+        python -m pip install pillow
+
+Run:
+    python ib_me.py
+
+Controls:
+    Click a photo card = open the photo preview
+    Photo preview: ĐÓNG ẢNH or Esc = close preview
+    LƯU CÂY = save the current tree scene as PNG/JPEG
+    XEM LẠI = replay spiral + star + foliage intro
+    MÀN KHÓA = return to the password screen
+    Space = pause/resume animation
+    F     = launch a celebratory firework burst
+    M     = toggle background Christmas melody
+    R     = restart snow
+    Esc   = quit the application
+"""
+
+from __future__ import annotations
+
+import math
+import random
+import sys
+import time
+import tkinter as tk
+import tkinter.font as tkfont
+from tkinter import filedialog, messagebox, simpledialog
+from pathlib import Path
+from typing import Optional
+
+try:
+    from PIL import Image, ImageOps, ImageTk, ImageGrab
+    PIL_AVAILABLE = True
+except ImportError:
+    Image = ImageOps = ImageTk = ImageGrab = None
+    PIL_AVAILABLE = False
+
+
+# ---------------------------------------------------------------------------
+# WINDOW / ART DIRECTION
+# ---------------------------------------------------------------------------
+TITLE = "IB ME - Fuller Spiral Christmas Tree"
+WIDTH, HEIGHT = 620, 820
+FPS_INTERVAL_MS = 33  # Target 30 FPS; callback delay compensates for render time.
+BACKGROUND_TOP = (3, 7, 18)
+BACKGROUND_BOTTOM = (9, 25, 43)
+TREE_TOP = 235
+TREE_BOTTOM = 710
+TREE_CENTER_X = WIDTH // 2
+
+PARTICLE_COUNT = 5500
+SNOW_COUNT = 78
+TREE_COLORS = (
+    "#bfeaff", "#e7f8ff", "#84c5ed", "#a9dfff",
+    "#d4efff", "#6fa8d7", "#f5fbff", "#91c9ef",
+)
+FAIRY_LIGHT_COLORS = ("#ffd479", "#ff8fa3", "#8ce99a", "#a5d8ff", "#ffe066")
+FIREWORK_COLORS = ("#ffe066", "#ff8fa3", "#99e9f2", "#ffd8a8", "#d0bfff", "#ffffff")
+SNOW_COLORS = ("#ffffff", "#e4f5ff", "#b8ddf6", "#f4fbff")
+MAX_PHOTOS = 6
+
+
+# ---------------------------------------------------------------------------
+# SMALL DRAWING HELPERS
+# ---------------------------------------------------------------------------
+def rgb_hex(rgb: tuple[int, int, int]) -> str:
+    return "#%02x%02x%02x" % tuple(max(0, min(255, int(v))) for v in rgb)
+
+
+def mix_color(a: tuple[int, int, int], b: tuple[int, int, int], t: float) -> tuple[int, int, int]:
+    t = max(0.0, min(1.0, t))
+    return tuple(round(x + (y - x) * t) for x, y in zip(a, b))
+
+
+def star_points(cx: float, cy: float, outer: float, inner: float,
+                rotation: float = -math.pi / 2) -> list[float]:
+    coords: list[float] = []
+    for i in range(10):
+        radius = outer if i % 2 == 0 else inner
+        angle = rotation + i * math.pi / 5
+        coords.extend((cx + math.cos(angle) * radius,
+                       cy + math.sin(angle) * radius))
+    return coords
+
+
+# ---------------------------------------------------------------------------
+# APPLICATION
+# ---------------------------------------------------------------------------
+class WinterTreeApp:
+    def __init__(self, root: tk.Tk) -> None:
+        self.root = root
+        self.root.title(TITLE)
+        self.root.configure(bg="#080e1c")
+        self.root.resizable(False, False)
+        self.closing = False
+        self.paused = False
+        self.t = 0.0
+        self.last_frame = time.perf_counter()
+        self.fps = 0.0
+        self.frame_number = 0
+        self.photo_paths: list[str] = []
+        self.photo_refs: list[object] = []
+        self.twinkle_items: list[tuple[int, float, str]] = []
+        self.fairy_lights: list[tuple[int, float, str]] = []
+        self.fireworks: list[dict[str, object]] = []
+        self.next_firework_in = 3.2
+        self.snow_items: list[dict[str, float | int]] = []
+        self.tree_reveal_queue: list[tuple[float, int]] = []
+        self.tree_reveal_cursor = 0
+        self.tree_reveal_rate = 46
+        self.tree_reveal_active = False
+        self.tree_record_by_id: dict[int, dict[str, object]] = {}
+        self.intro_phase = "spiral"
+        self.intro_elapsed = 0.0
+        self.spiral_duration = 1.25
+        self.spiral_path: list[tuple[float, float]] = []
+        self.spiral_segment_ids: list[tuple[int, int, int]] = []
+        self.spiral_segment_cursor = 0
+        self.spiral_cover_cursor = 0
+        self.spiral_sparkle_ids: list[int] = []
+        self.star_traveler_ids: list[int] = []
+        self.star_traveler_landed = False
+        self.pending_name: str | None = None
+        self.greeting_text = "MERRY CHRISTMAS"
+        self.name_reveal_groups: list[list[int]] = []
+        self.name_row_meta: list[dict[str, object]] = []
+        self.name_reveal_cursor = 0
+        self.name_reveal_char_cursor = 0
+        self.name_reveal_elapsed = 0.0
+        self.name_reveal_interval = 0.052
+        self.name_row_pause = 0.10
+        self.name_row_pause_left = 0.0
+        self.name_sweep_records: list[dict[str, object]] = []
+        self.name_finale_active = False
+        self.name_finale_started = False
+        self.name_finale_elapsed = 0.0
+        self.name_finale_center = (TREE_CENTER_X, 500)
+        self.name_finale_ring_ids: list[int] = []
+        self.name_finale_star_ids: list[int] = []
+        self.photo_fall_records: list[dict[str, object]] = []
+        self.santa_flight: Optional[dict[str, object]] = None
+        self.photo_popup: Optional[tk.Toplevel] = None
+        self.photo_popup_path: Optional[str] = None
+        self.photo_popup_image = None
+        self.letter_text: str = (
+            "Gửi bạn mùa Giáng Sinh an lành và ấm áp,\n\n"
+            "Chúc bạn luôn rạng rỡ như ánh sao trên đỉnh cây thông, "
+            "mọi ước mơ đều hóa thành hiện thực trong năm mới!"
+        )
+        self.letter_popup: Optional[tk.Toplevel] = None
+        self.letter_editor: Optional[tk.Text] = None
+
+        self.tree_particle_records: list[dict[str, object]] = []
+        self.drag_particles: list[dict[str, object]] = []
+        self.dragging = False
+        self.drag_mouse_x = 0.0
+        self.drag_mouse_y = 0.0
+
+        self.canvas = tk.Canvas(
+            root, width=WIDTH, height=HEIGHT,
+            bg="#030812", highlightthickness=0, bd=0,
+        )
+        self.canvas.pack(side="top", padx=0, pady=0)
+
+        self.canvas.bind("<ButtonPress-1>", self._start_particle_drag)
+        self.canvas.bind("<B1-Motion>", self._move_particle_drag)
+        self.canvas.bind("<ButtonRelease-1>", self._end_particle_drag)
+
+        self.name_var = tk.StringVar(value="")
+        self._build_controls()
+        self._draw_background()
+        self._draw_snow_hills()
+        self._draw_tree_particles()
+        self._draw_fairy_lights()
+        self._draw_gift_boxes()
+        self._draw_star()
+        self._draw_greetings()
+        self._draw_snowman()
+        if self.name_var.get().strip():
+            self._draw_name(self.name_var.get())
+        self._draw_snow()
+        self._draw_hud()
+
+        self.root.bind("<space>", self._toggle_pause)
+        self.root.bind("<r>", self._restart_snow)
+        self.root.bind("<R>", self._restart_snow)
+        self.root.bind("<f>", lambda _event: self.launch_firework())
+        self.root.bind("<F>", lambda _event: self.launch_firework())
+        self.root.bind("<Escape>", lambda _event: self.close())
+        self.root.protocol("WM_DELETE_WINDOW", self.close)
+        self.tick()
+
+    # ----- Controls ---------------------------------------------------------
+    def _build_controls(self) -> None:
+        panel = tk.Frame(
+            self.canvas, bg="#0b1424", height=64, width=604,
+            highlightthickness=1, highlightbackground="#294766", bd=0,
+        )
+        panel.pack_propagate(False)
+        self.controls_panel = panel
+        self.controls_window_id = self.canvas.create_window(
+            WIDTH // 2, 80, window=panel, width=604, height=64,
+            anchor="center", tags="control_panel",
+        )
+
+        title = tk.Label(
+            panel, text="TÊN TRÊN CÂY NOEL  •  BẤM ẢNH PHÓNG TO  •  F: PHÁO HOA",
+            bg="#0b1424", fg="#b9dfff",
+            font=("Segoe UI", 8, "bold"), anchor="w",
+        )
+        title.place(x=10, y=3)
+
+        self.name_entry = tk.Entry(
+            panel, textvariable=self.name_var,
+            bg="#101e32", fg="#f1f8ff", insertbackground="white",
+            relief="flat", font=("Segoe UI", 10),
+            highlightthickness=1, highlightbackground="#294766",
+            highlightcolor="#8ed5ff",
+        )
+        self.name_entry.place(x=10, y=26, width=96, height=28)
+        self.name_entry.bind("<Return>", lambda _event: self.create_tree())
+
+        self._make_button(panel, "HIỆN TÊN", self.create_tree, x=110, width=56)
+        self._make_button(panel, "LỜI CHÚC", self.edit_greeting, x=170, width=56)
+        self._make_button(panel, "CHỌN ẢNH", self.select_photos, x=230, width=58)
+        self._make_button(panel, "BỎ ẢNH", self.clear_photos, x=292, width=52)
+        self._make_button(panel, "XEM LẠI", self.replay_tree_intro, x=348, width=74)
+        self._make_button(panel, "LƯU CÂY", self.save_tree, x=426, width=76)
+        self._make_button(panel, "MÀN KHÓA", self.return_to_lock_screen, x=506, width=88)
+
+    def edit_greeting(self) -> None:
+        """Let the user customize the festive greeting displayed above the tree."""
+        updated = simpledialog.askstring(
+            "Lời chúc Giáng Sinh",
+            "Nhập lời chúc hiển thị phía trên cây Noel:",
+            initialvalue=self.greeting_text,
+            parent=self.root,
+        )
+        if updated is None:
+            return
+        cleaned = " ".join(updated.strip().split())
+        self.greeting_text = cleaned[:42] if cleaned else "MERRY CHRISTMAS"
+        self.canvas.itemconfigure(self.merry, text=self.greeting_text)
+        self.launch_firework(TREE_CENTER_X, 165)
+
+    def _export_saved_state(self) -> dict[str, object]:
+        """Export current tree customization state so it persists across lock & reload."""
+        return {
+            "name": " ".join(self.name_var.get().strip().split()),
+            "greeting": self.greeting_text,
+            "photo_paths": list(self.photo_paths[:MAX_PHOTOS]),
+            "letter_text": self._get_current_letter_text(),
+        }
+
+    def _apply_saved_state(self, state: Optional[dict[str, object]], replay_intro: bool = False) -> None:
+        """Apply saved name, greeting, photos, and letter onto the tree."""
+        if not state:
+            return
+        name = " ".join(str(state.get("name", "")).strip().split())
+        greeting = " ".join(str(state.get("greeting", "MERRY CHRISTMAS")).strip().split())
+        raw_photos = state.get("photo_paths", [])
+        photos = [str(p) for p in raw_photos][:MAX_PHOTOS] if isinstance(raw_photos, (list, tuple)) else []
+        if "letter_text" in state and state["letter_text"] is not None:
+            self.letter_text = str(state["letter_text"])
+
+        self.greeting_text = greeting[:42] if greeting else "MERRY CHRISTMAS"
+        if hasattr(self, "merry"):
+            self.canvas.itemconfigure(self.merry, text=self.greeting_text)
+
+        self.name_var.set(name)
+        if replay_intro:
+            self.pending_name = name if name else None
+        else:
+            self.pending_name = None
+            if name:
+                self._draw_name(name)
+            else:
+                self.canvas.delete("name_text")
+                self.canvas.delete("name_fx")
+
+        self.photo_paths = photos
+        if photos:
+            self._draw_photos()
+        else:
+            self.clear_photos()
+
+    def replay_tree_intro(self) -> None:
+        """Replay spiral, foliage, name, photos, and Santa sleigh flight from scratch."""
+        current_name = " ".join(self.name_var.get().strip().split())
+        current_photos = list(self.photo_paths[:MAX_PHOTOS])
+        self._restart_tree_appearance()
+        if current_name:
+            self.pending_name = current_name
+        if current_photos:
+            self._draw_photos()
+
+    def save_tree(self) -> None:
+        """Save current tree state in memory so it stays intact when returning to lock screen."""
+        self._close_photo_popup()
+        saved_state = self._export_saved_state()
+        self.root._saved_tree_state = saved_state
+        if hasattr(self.root, "_password_gate") and self.root._password_gate is not None:
+            self.root._password_gate.saved_tree_state = saved_state
+
+        self.launch_firework(TREE_CENTER_X, 165)
+        messagebox.showinfo(
+            "Đã lưu cây Noel",
+            "Đã lưu cây hiện tại (tên, lời chúc, ảnh).\n"
+            "Khi thoát ra màn hình khóa và mở lại, cây sẽ vẫn được giữ nguyên.",
+            parent=self.root,
+        )
+
+    def focus_name_entry(self) -> None:
+        self.name_entry.focus_set()
+        self.name_entry.selection_range(0, tk.END)
+
+    @staticmethod
+    def _make_button(parent: tk.Widget, text: str, command, x: int, width: int) -> tk.Button:
+        button = tk.Button(
+            parent, text=text, command=command,
+            bg="#c7eaff", fg="#0a1b2e", activebackground="#e3f5ff",
+            activeforeground="#0a1b2e", relief="flat", bd=0,
+            font=("Segoe UI", 7, "bold"), cursor="hand2",
+        )
+        button.place(x=x, y=26, width=width, height=28)
+        return button
+
+    def create_tree(self) -> None:
+        """Update only the name on the existing tree; do not rebuild the foliage."""
+        name = " ".join(self.name_var.get().strip().split())
+        if not name:
+            self.pending_name = None
+            self.canvas.delete("name_text")
+            self.canvas.delete("name_fx")
+            self.name_reveal_groups.clear()
+            self.name_row_meta.clear()
+            self.name_sweep_records.clear()
+            self.name_reveal_cursor = 0
+            self.name_reveal_char_cursor = 0
+            self.name_reveal_elapsed = 0.0
+            self.name_row_pause_left = 0.0
+            self.name_finale_active = False
+            self.name_finale_started = False
+            return
+
+        self.pending_name = None
+        self._draw_name(name)
+
+    def select_photos(self) -> None:
+        paths = filedialog.askopenfilenames(
+            parent=self.root,
+            title=f"Chọn tối đa {MAX_PHOTOS} ảnh",
+            filetypes=[
+                ("Ảnh", "*.png *.jpg *.jpeg *.gif *.bmp"),
+                ("PNG", "*.png"), ("JPEG", "*.jpg *.jpeg"),
+                ("GIF", "*.gif"), ("Tất cả tệp", "*.*"),
+            ],
+        )
+        if not paths:
+            return
+        self.photo_paths = list(paths[:MAX_PHOTOS])
+        self._draw_photos()
+
+    def clear_photos(self) -> None:
+        self._close_photo_popup()
+        self._clear_santa_flight()
+        self.photo_paths.clear()
+        self.photo_refs.clear()
+        self.photo_fall_records.clear()
+        self.canvas.delete("photos")
+
+    # ----- Background and scene --------------------------------------------
+    def _draw_background(self) -> None:
+        bands = 36
+        for i in range(bands):
+            y0 = i * HEIGHT / bands
+            y1 = (i + 1) * HEIGHT / bands + 1
+            color = rgb_hex(mix_color(BACKGROUND_TOP, BACKGROUND_BOTTOM, i / (bands - 1)))
+            self.canvas.create_rectangle(0, y0, WIDTH, y1, fill=color, outline=color,
+                                         tags="background")
+
+        rnd = random.Random(811)
+        for _ in range(130):
+            x = rnd.uniform(8, WIDTH - 8)
+            y = rnd.uniform(15, 705)
+            size = rnd.choice((1, 1, 1.3, 1.7))
+            color = rnd.choice(("#4c6e91", "#6f94b7", "#9fc9e8", "#d3eaff"))
+            self.canvas.create_oval(x, y, x + size, y + size, fill=color,
+                                    outline="", tags="background_stars")
+
+        self.canvas.create_text(
+            18, 22, anchor="nw", text="NOEL  ✦  WINTER LIGHTS",
+            fill="#a7d9ff", font=("Segoe UI", 10, "bold"),
+        )
+
+    def _draw_snow_hills(self) -> None:
+        hills = [
+            ("#8bb4d4", [(0, 720), (80, 697), (165, 713), (260, 696),
+                          (360, 714), (460, 696), (540, 710), (620, 695), (620, 820), (0, 820)]),
+            ("#b3d2e9", [(0, 750), (90, 726), (185, 742), (290, 720),
+                          (392, 746), (500, 722), (620, 744), (620, 820), (0, 820)]),
+            ("#dcecf8", [(0, 785), (100, 764), (205, 779), (310, 758),
+                          (420, 780), (520, 760), (620, 777), (620, 820), (0, 820)]),
+        ]
+        for color, points in hills:
+            flattened = [v for point in points for v in point]
+            self.canvas.create_polygon(
+                *flattened, fill=color, outline="", smooth=True,
+                splinesteps=24, tags="snow_hills",
+            )
+        self.canvas.create_line(
+            0, 720, 80, 697, 165, 713, 260, 696, 360, 714,
+            460, 696, 540, 710, 620, 695,
+            fill="#e8f7ff", width=2, smooth=True, splinesteps=24,
+        )
+
+    def _draw_gift_boxes(self) -> None:
+        gifts = [
+            (62, 670, 48, 43, "#a82d49", "#d84c68", "#f7df9b"),
+            (122, 654, 58, 55, "#1c568d", "#347db4", "#fff0c8"),
+            (194, 675, 47, 39, "#713f91", "#985eb8", "#f4d36f"),
+            (369, 675, 48, 40, "#17684f", "#2a9270", "#f8e3a9"),
+            (430, 653, 58, 56, "#a82d49", "#d64c60", "#f9e6b8"),
+            (500, 675, 45, 40, "#a96b20", "#d99a37", "#eaf7ff"),
+        ]
+        for index, (x, y, w, h, body, lid, ribbon) in enumerate(gifts):
+            tag = ("gift_boxes", f"gift_{index}")
+            cx = x + w / 2
+            self.canvas.create_oval(
+                x - 5, y + h - 2, x + w + 10, y + h + 9,
+                fill="#071321", outline="", stipple="gray50", tags=tag,
+            )
+            self.canvas.create_polygon(
+                x + w - 8, y + 7, x + w + 2, y + 1,
+                x + w + 2, y + h - 5, x + w - 8, y + h,
+                fill=body, outline="#f4dca5", width=0.8, tags=tag,
+            )
+            self.canvas.create_rectangle(
+                x, y + 7, x + w - 7, y + h,
+                fill=body, outline="#f5dfad", width=1.0, tags=tag,
+            )
+            self.canvas.create_polygon(
+                x - 1, y + 7, x + 7, y, x + w + 2, y,
+                x + w - 7, y + 7,
+                fill=lid, outline="#fff0c9", width=1.0, tags=tag,
+            )
+            self.canvas.create_rectangle(
+                cx - 4.5, y + 5, cx + 4.5, y + h,
+                fill=ribbon, outline="", tags=tag,
+            )
+            self.canvas.create_rectangle(
+                x, y + h * 0.43, x + w - 7, y + h * 0.43 + 6,
+                fill=ribbon, outline="", tags=tag,
+            )
+            self.canvas.create_line(
+                x + 5, y + 11, x + 5, y + h - 5,
+                fill="#ffffff", width=1, stipple="gray50", tags=tag,
+            )
+            self.canvas.create_oval(
+                cx - 15, y - 13, cx + 1, y + 2,
+                fill=ribbon, outline="#fff2ce", width=1.0, tags=tag,
+            )
+            self.canvas.create_oval(
+                cx - 1, y - 13, cx + 15, y + 2,
+                fill=ribbon, outline="#fff2ce", width=1.0, tags=tag,
+            )
+            self.canvas.create_oval(
+                cx - 4, y - 5, cx + 4, y + 3,
+                fill="#fff2ce", outline="#ffffff", width=0.7, tags=tag,
+            )
+            self.canvas.create_oval(
+                x + w - 17, y + h - 15, x + w - 13, y + h - 11,
+                fill="#fff4d6", outline="", tags=tag,
+            )
+
+    def _draw_fairy_lights(self) -> None:
+        """Add festive warm and pastel fairy lights along the tree silhouette."""
+        rnd = random.Random(20261225)
+        height = TREE_BOTTOM - TREE_TOP
+        self.fairy_lights.clear()
+        for i in range(44):
+            q = 0.08 + 0.86 * (i / 43)
+            radius = 10.0 + 178.0 * ((1.0 - q) ** 0.94)
+            side = -1.0 if i % 2 == 0 else 1.0
+            x = TREE_CENTER_X + side * radius * rnd.uniform(0.32, 0.92)
+            y = TREE_BOTTOM - q * height + rnd.uniform(-8.0, 8.0)
+            color = FAIRY_LIGHT_COLORS[i % len(FAIRY_LIGHT_COLORS)]
+            r = rnd.uniform(3.2, 4.6)
+            bulb = self.canvas.create_oval(
+                x - r, y - r, x + r, y + r,
+                fill=color, outline="#ffffff", width=0.6, tags="fairy_lights",
+            )
+            self.fairy_lights.append((bulb, rnd.uniform(0.0, math.tau), color))
+
+    def _draw_tree_particles(self) -> None:
+        rnd = random.Random(20261212)
+        height = TREE_BOTTOM - TREE_TOP
+        turns = 17.0
+        max_wire_radius = 184.0
+
+        self.spiral_path = []
+        path_steps = 850
+        for i in range(path_steps + 1):
+            q = i / path_steps
+            angle = q * math.tau * turns - math.pi / 2
+            radius = 7.0 + max_wire_radius * ((1.0 - q) ** 0.94)
+            x = TREE_CENTER_X + math.cos(angle) * radius
+            y = TREE_BOTTOM - q * height
+            self.spiral_path.append((x, y))
+
+        anchor_count = 300
+        leaves_per_anchor = 14
+        creation_order = 0
+        for anchor_index in range(anchor_count):
+            q = anchor_index / (anchor_count - 1)
+            angle = q * math.tau * turns - math.pi / 2
+            radius = 7.0 + max_wire_radius * ((1.0 - q) ** 0.94)
+            anchor_x = TREE_CENTER_X + math.cos(angle) * radius
+            anchor_y = TREE_BOTTOM - q * height
+            side = 1.0 if anchor_x >= TREE_CENTER_X else -1.0
+            branch_length = 14.0 + 82.0 * ((1.0 - q) ** 0.76)
+
+            for needle_index in range(leaves_per_anchor):
+                if needle_index < 4:
+                    x = anchor_x + rnd.gauss(0.0, 5.0)
+                    y = anchor_y + rnd.uniform(-11.0, 11.0)
+                    size = rnd.uniform(3.4, 5.0)
+                elif needle_index < 10:
+                    inward = radius * rnd.uniform(0.06, 0.98)
+                    x = anchor_x - side * inward + rnd.gauss(0.0, 5.0)
+                    y = anchor_y + rnd.uniform(-18.0, 18.0) + rnd.gauss(0.0, 3.0)
+                    size = rnd.uniform(3.5, 5.2)
+                else:
+                    along = rnd.uniform(0.08, 1.0)
+                    x = anchor_x + side * branch_length * along + rnd.gauss(0.0, 4.2)
+                    y = anchor_y + 9.0 * along + rnd.uniform(-14.0, 15.0)
+                    size = rnd.uniform(2.8, 4.2)
+
+                color = rnd.choice(TREE_COLORS)
+                if rnd.random() < 0.13:
+                    color = rnd.choice(("#f2fbff", "#d8f2ff", "#fff0bd", "#eaf8ff"))
+                item = self.canvas.create_oval(
+                    x - size, y - size, x + size, y + size,
+                    fill=color, outline="", state="hidden", tags="tree_particles",
+                )
+                record = {
+                    "id": item,
+                    "base_x": x, "base_y": y,
+                    "x": x, "y": y,
+                    "vx": 0.0, "vy": 0.0,
+                    "grab_dx": 0.0, "grab_dy": 0.0,
+                    "grabbed": False, "active": False, "visible": False,
+                    "size": size, "color": color,
+                }
+                self.tree_particle_records.append(record)
+                self.tree_record_by_id[item] = record
+                self.tree_reveal_queue.append((float(q), item))
+                creation_order += 1
+                if creation_order % 65 == 0:
+                    self.twinkle_items.append((item, rnd.uniform(0, math.tau), color))
+
+        inner_fill_count = 1300
+        for _ in range(inner_fill_count):
+            q = rnd.uniform(0.035, 0.985)
+            radius = 7.0 + max_wire_radius * ((1.0 - q) ** 0.94)
+            half_width = max(7.0, radius * 0.94)
+            x_offset = max(-half_width, min(half_width,
+                rnd.gauss(0.0, max(4.0, half_width * 0.54))))
+            x = TREE_CENTER_X + x_offset
+            y = TREE_BOTTOM - q * height + rnd.uniform(-17.0, 17.0)
+            size = rnd.uniform(3.5, 5.4)
+            color = rnd.choice(("#bfeaff", "#e7f8ff", "#84c5ed", "#a9dfff",
+                                "#d4efff", "#91c9ef", "#f5fbff"))
+            item = self.canvas.create_oval(
+                x - size, y - size, x + size, y + size,
+                fill=color, outline="", state="hidden", tags="tree_particles",
+            )
+            record = {
+                "id": item, "base_x": x, "base_y": y, "x": x, "y": y,
+                "vx": 0.0, "vy": 0.0, "grab_dx": 0.0, "grab_dy": 0.0,
+                "grabbed": False, "active": False, "visible": False,
+                "size": size, "color": color,
+            }
+            self.tree_particle_records.append(record)
+            self.tree_record_by_id[item] = record
+            self.tree_reveal_queue.append((float(q), item))
+            creation_order += 1
+
+        self.tree_reveal_queue.sort(key=lambda entry: entry[0])
+        self.tree_reveal_cursor = 0
+        self.tree_reveal_rate = 46
+        self.tree_reveal_active = False
+
+        self.spiral_segment_ids = []
+        wire_segments = 100
+        path_last = len(self.spiral_path) - 1
+        for segment_index in range(wire_segments):
+            a = round(segment_index * path_last / wire_segments)
+            b = round((segment_index + 1) * path_last / wire_segments)
+            x1, y1 = self.spiral_path[a]
+            x2, y2 = self.spiral_path[b]
+            layer_ids = (
+                self.canvas.create_line(
+                    x1, y1, x2, y2, fill="#80541d", width=9,
+                    capstyle=tk.ROUND, joinstyle=tk.ROUND,
+                    state="hidden", tags="spiral_wire",
+                ),
+                self.canvas.create_line(
+                    x1, y1, x2, y2, fill="#f0b943", width=5,
+                    capstyle=tk.ROUND, joinstyle=tk.ROUND,
+                    state="hidden", tags="spiral_wire",
+                ),
+                self.canvas.create_line(
+                    x1, y1, x2, y2, fill="#fff0b4", width=1.7,
+                    capstyle=tk.ROUND, joinstyle=tk.ROUND,
+                    state="hidden", tags="spiral_wire",
+                ),
+            )
+            self.spiral_segment_ids.append(layer_ids)
+        self.spiral_segment_cursor = 0
+        self.spiral_cover_cursor = 0
+        self.canvas.tag_raise("tree_particles")
+        self.canvas.tag_raise("fairy_lights")
+        self.spiral_sparkle_ids = [
+            self.canvas.create_oval(
+                TREE_CENTER_X - 3, TREE_BOTTOM - 3,
+                TREE_CENTER_X + 3, TREE_BOTTOM + 3,
+                fill="#fff8dc", outline="#ffffff", width=1,
+                state="hidden", tags="intro_sparkle",
+            )
+            for _ in range(14)
+        ]
+        self.intro_phase = "spiral"
+        self.intro_elapsed = 0.0
+
+    def _restart_tree_appearance(self) -> None:
+        self.dragging = False
+        self.drag_particles.clear()
+        self.canvas.configure(cursor="")
+        for record in self.tree_particle_records:
+            item = int(record["id"])
+            x = float(record["base_x"])
+            y = float(record["base_y"])
+            size = float(record["size"])
+            record["x"], record["y"] = x, y
+            record["vx"], record["vy"] = 0.0, 0.0
+            record["grabbed"] = False
+            record["active"] = False
+            record["visible"] = False
+            self.canvas.coords(item, x - size, y - size, x + size, y + size)
+            self.canvas.itemconfigure(item, fill=str(record["color"]), state="hidden")
+        self.canvas.itemconfigure("tree_particles", state="hidden")
+        self.canvas.itemconfigure("spiral_wire", state="hidden")
+        self.canvas.itemconfigure("star_glow", state="hidden")
+        self.canvas.itemconfigure("star", state="hidden")
+        self.star_traveler_landed = False
+        self.spiral_segment_cursor = 0
+        self.spiral_cover_cursor = 0
+        self.canvas.itemconfigure("intro_sparkle", state="hidden")
+        self.canvas.delete("name_text")
+        self.canvas.delete("name_fx")
+        self.name_reveal_groups.clear()
+        self.name_row_meta.clear()
+        self.name_sweep_records.clear()
+        self.name_reveal_cursor = 0
+        self.name_reveal_char_cursor = 0
+        self.name_reveal_elapsed = 0.0
+        self.name_row_pause_left = 0.0
+        self.name_finale_active = False
+        self.name_finale_started = False
+        self.name_finale_elapsed = 0.0
+        self.tree_reveal_cursor = 0
+        self.tree_reveal_active = False
+        self.intro_phase = "spiral"
+        self.intro_elapsed = 0.0
+
+    def _advance_tree_reveal(self, frame_dt: float) -> None:
+        self.intro_elapsed += min(frame_dt, 0.08)
+
+        if self.intro_phase == "spiral":
+            progress = min(1.0, self.intro_elapsed / self.spiral_duration)
+            path_index = min(len(self.spiral_path) - 1,
+                             int(progress * (len(self.spiral_path) - 1)))
+            x, y = self.spiral_path[path_index]
+            rotation = -math.pi / 2 + progress * math.tau * 5.0
+            pulse = 0.96 + 0.12 * (0.5 + 0.5 * math.sin(self.t * 12.0))
+            self._move_star_traveler(x, y, rotation, pulse)
+
+            target_segments = min(
+                len(self.spiral_segment_ids),
+                max(1, int(progress * len(self.spiral_segment_ids))),
+            )
+            while self.spiral_segment_cursor < target_segments:
+                for item in self.spiral_segment_ids[self.spiral_segment_cursor]:
+                    self.canvas.itemconfigure(item, state="normal")
+                self.spiral_segment_cursor += 1
+
+            for i, item in enumerate(self.spiral_sparkle_ids):
+                q = max(0.0, progress - i * 0.035)
+                if q <= 0.0:
+                    self.canvas.itemconfigure(item, state="hidden")
+                    continue
+                point_index = min(len(self.spiral_path) - 1,
+                                  int(q * (len(self.spiral_path) - 1)))
+                sx, sy = self.spiral_path[point_index]
+                radius = 1.5 + 1.0 * (0.5 + 0.5 * math.sin(self.t * 8 + i))
+                self.canvas.coords(item, sx-radius, sy-radius, sx+radius, sy+radius)
+                self.canvas.itemconfigure(item, state="normal")
+
+            if progress >= 1.0:
+                self.canvas.itemconfigure("intro_sparkle", state="hidden")
+                self.intro_phase = "star_land"
+                self.intro_elapsed = 0.0
+            return
+
+        if self.intro_phase == "star_land":
+            progress = min(1.0, self.intro_elapsed / 0.34)
+            eased = progress * progress * (3.0 - 2.0 * progress)
+            sx, sy = self.spiral_path[-1]
+            tx, ty = TREE_CENTER_X, 207.0
+            x = sx + (tx - sx) * eased
+            y = sy + (ty - sy) * eased - math.sin(progress * math.pi) * 13.0
+            rotation = -math.pi / 2 + math.tau * 5.0 + (1.0 - eased) * 0.75
+            self._move_star_traveler(x, y, rotation, 1.0 + 0.12 * math.sin(progress * math.pi))
+            if progress >= 1.0:
+                self.canvas.itemconfigure("star_traveler", state="hidden")
+                self.canvas.itemconfigure("star_glow", state="normal")
+                self.canvas.itemconfigure("star", state="normal")
+                self.star_traveler_landed = True
+                self.intro_phase = "leaves"
+                self.intro_elapsed = 0.0
+                self.tree_reveal_cursor = 0
+                self.tree_reveal_active = True
+                self.launch_firework(TREE_CENTER_X - 110, 175)
+                self.launch_firework(TREE_CENTER_X + 110, 175)
+            return
+
+        if self.intro_phase == "leaves":
+            stop = min(len(self.tree_reveal_queue),
+                       self.tree_reveal_cursor + self.tree_reveal_rate)
+            for _order, item in self.tree_reveal_queue[self.tree_reveal_cursor:stop]:
+                self.canvas.itemconfigure(item, state="normal")
+                record = self.tree_record_by_id.get(item)
+                if record is not None:
+                    record["visible"] = True
+            self.tree_reveal_cursor = stop
+
+            if self.tree_reveal_cursor > 0:
+                reached_q = self.tree_reveal_queue[self.tree_reveal_cursor - 1][0]
+                target_cover = min(
+                    len(self.spiral_segment_ids),
+                    int(reached_q * len(self.spiral_segment_ids)) + 1,
+                )
+                while self.spiral_cover_cursor < target_cover:
+                    for item in self.spiral_segment_ids[self.spiral_cover_cursor]:
+                        self.canvas.itemconfigure(item, state="hidden")
+                    self.spiral_cover_cursor += 1
+
+            if self.tree_reveal_cursor >= len(self.tree_reveal_queue):
+                self.tree_reveal_active = False
+                self.canvas.itemconfigure("spiral_wire", state="hidden")
+                self.canvas.itemconfigure("intro_sparkle", state="hidden")
+                self.intro_phase = "complete"
+                self.launch_firework(TREE_CENTER_X, 165)
+                if self.pending_name:
+                    name = self.pending_name
+                    self.pending_name = None
+                    self._draw_name(name)
+
+    # ----- Detailed glowing five-point star --------------------------------
+    def _draw_star(self) -> None:
+        cx, cy = TREE_CENTER_X, 207
+        self.star_halos: list[int] = []
+        for radius, color, stipple in (
+            (62, "#123c65", "gray25"),
+            (48, "#1d6192", "gray50"),
+            (34, "#4b9fca", "gray50"),
+        ):
+            item = self.canvas.create_oval(
+                cx - radius, cy - radius, cx + radius, cy + radius,
+                fill=color, outline="", stipple=stipple, state="hidden", tags="star_glow",
+            )
+            self.star_halos.append(item)
+
+        outer = star_points(cx, cy, 39, 18, rotation=-math.pi / 2)
+        outer_id = self.canvas.create_polygon(
+            *outer, fill="#6ab9e8", outline="#e8f8ff", width=3,
+            smooth=True, splinesteps=16, tags="star",
+        )
+        inner = star_points(cx, cy + 1, 29, 13.5, rotation=-math.pi / 2)
+        self.star_face = self.canvas.create_polygon(
+            *inner, fill="#c7efff", outline="#ffffff", width=1.5,
+            smooth=True, splinesteps=16, tags="star",
+        )
+        self.canvas.create_polygon(
+            cx, cy - 28, cx + 8, cy - 5, cx + 1, cy + 1,
+            cx - 9, cy - 5, fill="#f5fdff", outline="", tags="star",
+        )
+        self.canvas.create_polygon(
+            cx, cy - 28, cx - 9, cy - 5, cx - 1, cy + 1,
+            fill="#8ed5f5", outline="", tags="star",
+        )
+        self.canvas.create_oval(cx - 5, cy - 5, cx + 5, cy + 5,
+                                fill="#ffffff", outline="#eafaff", tags="star")
+        self.star_outer = outer_id
+
+        for x, y, glyph in ((cx - 49, cy - 23, "✦"), (cx + 47, cy - 12, "✧"),
+                            (cx + 34, cy + 35, "✦"), (cx - 36, cy + 38, "✧")):
+            self.canvas.create_text(x, y, text=glyph, fill="#d6f3ff",
+                                    font=("Segoe UI Symbol", 12, "bold"), tags="star")
+
+        self.canvas.addtag_withtag("star_interactive", "star")
+        self.canvas.addtag_withtag("star_interactive", "star_glow")
+        self.canvas.itemconfigure("star", state="hidden")
+        self.star_traveler_ids.clear()
+        start_x, start_y = self.spiral_path[0] if self.spiral_path else (TREE_CENTER_X, TREE_BOTTOM)
+        self.star_traveler_ids.append(self.canvas.create_oval(
+            start_x - 22, start_y - 22, start_x + 22, start_y + 22,
+            fill="#d99b2b", outline="", stipple="gray25", tags="star_traveler",
+        ))
+        self.star_traveler_ids.append(self.canvas.create_oval(
+            start_x - 13, start_y - 13, start_x + 13, start_y + 13,
+            fill="#ffe9a6", outline="", stipple="gray50", tags="star_traveler",
+        ))
+        self.star_traveler_ids.append(self.canvas.create_polygon(
+            *star_points(start_x, start_y, 15, 6.5),
+            fill="#ffd45f", outline="#fff8dc", width=1.8,
+            smooth=True, splinesteps=12, tags="star_traveler",
+        ))
+        self.star_traveler_ids.append(self.canvas.create_oval(
+            start_x - 2.8, start_y - 2.8, start_x + 2.8, start_y + 2.8,
+            fill="#ffffff", outline="", tags="star_traveler",
+        ))
+        self.star_traveler_landed = False
+
+    def _move_star_traveler(self, x: float, y: float, rotation: float,
+                            scale: float = 1.0) -> None:
+        if len(self.star_traveler_ids) != 4:
+            return
+        glow_r = 22.0 * scale
+        inner_r = 13.0 * scale
+        core_r = 2.8 * scale
+        self.canvas.coords(self.star_traveler_ids[0], x-glow_r, y-glow_r, x+glow_r, y+glow_r)
+        self.canvas.coords(self.star_traveler_ids[1], x-inner_r, y-inner_r, x+inner_r, y+inner_r)
+        self.canvas.coords(
+            self.star_traveler_ids[2],
+            *star_points(x, y, 15.0 * scale, 6.5 * scale, rotation=rotation),
+        )
+        self.canvas.coords(self.star_traveler_ids[3], x-core_r, y-core_r, x+core_r, y+core_r)
+
+    def _draw_greetings(self) -> None:
+        self.merry = self.canvas.create_text(
+            TREE_CENTER_X, 143, text=self.greeting_text, fill="#e8f6ff",
+            font=("Segoe UI", 10, "bold"), anchor="center",
+        )
+
+    def _draw_snowman(self) -> None:
+        x, y = 584, 695
+        self.canvas.create_oval(x - 27, y + 42, x + 27, y + 51,
+                                fill="#89aeca", outline="", tags="snowman")
+        self.canvas.create_oval(x - 23, y + 2, x + 23, y + 49,
+                                fill="#f3f9ff", outline="#b8d7ec", width=1.5, tags="snowman")
+        self.canvas.create_oval(x - 17, y - 30, x + 17, y + 5,
+                                fill="#f8fcff", outline="#b8d7ec", width=1.2, tags="snowman")
+        self.canvas.create_rectangle(x - 16, y - 37, x + 16, y - 31,
+                                     fill="#192d49", outline="#6d8eae", tags="snowman")
+        self.canvas.create_rectangle(x - 10, y - 52, x + 12, y - 36,
+                                     fill="#243b5c", outline="#7fa4c7", tags="snowman")
+        self.canvas.create_rectangle(x - 20, y - 5, x + 20, y + 2,
+                                     fill="#b52d46", outline="", tags="snowman")
+        self.canvas.create_polygon(x + 10, y - 2, x + 22, y + 20, x + 13, y + 16,
+                                   fill="#b52d46", outline="", tags="snowman")
+        self.canvas.create_oval(x - 8, y - 18, x - 4, y - 14,
+                                fill="#1c2d40", outline="", tags="snowman")
+        self.canvas.create_oval(x + 5, y - 18, x + 9, y - 14,
+                                fill="#1c2d40", outline="", tags="snowman")
+        self.canvas.create_polygon(x, y - 12, x + 13, y - 9, x, y - 7,
+                                   fill="#ec8d36", outline="", tags="snowman")
+        for by in (y + 12, y + 24, y + 35):
+            self.canvas.create_oval(x - 2, by - 2, x + 2, by + 2,
+                                    fill="#6a8299", outline="", tags="snowman")
+
+    # ----- Sky Fireworks ----------------------------------------------------
+    def launch_firework(self, cx: float | None = None, cy: float | None = None) -> None:
+        """Spawn a gentle sky firework burst above/around the tree."""
+        if cx is None:
+            cx = random.uniform(75, WIDTH - 75)
+        if cy is None:
+            cy = random.uniform(130, 310)
+        color = random.choice(FIREWORK_COLORS)
+        sparks: list[dict[str, float | int]] = []
+        count = 22
+        for i in range(count):
+            angle = i * math.tau / count + random.uniform(-0.12, 0.12)
+            speed = random.uniform(34.0, 78.0)
+            dot = self.canvas.create_oval(
+                cx - 2, cy - 2, cx + 2, cy + 2,
+                fill=color, outline="", tags="fireworks",
+            )
+            sparks.append({
+                "id": dot,
+                "x": cx, "y": cy,
+                "vx": math.cos(angle) * speed,
+                "vy": math.sin(angle) * speed,
+                "r": random.uniform(1.6, 2.8),
+            })
+        self.fireworks.append({
+            "elapsed": 0.0,
+            "duration": random.uniform(0.95, 1.35),
+            "sparks": sparks,
+        })
+        self.canvas.tag_lower("fireworks", "tree_particles")
+
+    def _update_fireworks(self, frame_dt: float) -> None:
+        dt = min(0.08, max(0.0, frame_dt))
+        self.next_firework_in -= dt
+        if self.next_firework_in <= 0.0:
+            self.launch_firework()
+            self.next_firework_in = random.uniform(3.4, 6.2)
+
+        if not self.fireworks:
+            return
+        active_bursts: list[dict[str, object]] = []
+        for burst in self.fireworks:
+            elapsed = float(burst["elapsed"]) + dt
+            duration = float(burst["duration"])
+            burst["elapsed"] = elapsed
+            sparks = burst["sparks"]
+            if elapsed >= duration:
+                for sp in sparks:
+                    self.canvas.delete(int(sp["id"]))
+                continue
+            fade = max(0.15, 1.0 - elapsed / duration)
+            for sp in sparks:
+                vx = float(sp["vx"]) * (0.95 ** (dt * 30.0))
+                vy = float(sp["vy"]) * (0.95 ** (dt * 30.0)) + 26.0 * dt
+                x = float(sp["x"]) + vx * dt
+                y = float(sp["y"]) + vy * dt
+                r = float(sp["r"]) * fade
+                sp["x"], sp["y"], sp["vx"], sp["vy"] = x, y, vx, vy
+                self.canvas.coords(int(sp["id"]), x - r, y - r, x + r, y + r)
+            active_bursts.append(burst)
+        self.fireworks = active_bursts
+
+    # ----- Name / photos ----------------------------------------------------
+    def _draw_name(self, value: str) -> None:
+        self.canvas.delete("name_text")
+        self.canvas.delete("name_fx")
+        self.name_reveal_groups.clear()
+        self.name_row_meta.clear()
+        self.name_sweep_records.clear()
+        self.name_reveal_cursor = 0
+        self.name_reveal_elapsed = 0.0
+        self.name_finale_active = False
+        self.name_finale_started = False
+        self.name_finale_elapsed = 0.0
+
+        name = " ".join(value.strip().split())
+        if not name:
+            return
+
+        max_rows = min(9, max(4, len(name)))
+        lengths: list[int] = []
+        for row_index in range(1, max_rows + 1):
+            amount = max(1, round(len(name) * row_index / max_rows))
+            prefix = name[:amount].rstrip()
+            if prefix and (not lengths or prefix != name[:lengths[-1]].rstrip()):
+                lengths.append(amount)
+        if not lengths or name[:lengths[-1]].rstrip() != name:
+            lengths.append(len(name))
+
+        row_gap = min(45.0, max(31.0, 335.0 / max(1, len(lengths) - 1)))
+        start_y = 344.0 if len(lengths) >= 6 else 385.0
+        display_rows: list[tuple[str, float, float]] = []
+        for i, amount in enumerate(lengths):
+            line = name[:amount].rstrip()
+            if not line:
+                continue
+            y = start_y + i * row_gap
+            q = max(0.0, min(1.0, (y - TREE_TOP) / (TREE_BOTTOM - TREE_TOP)))
+            half_width = 8.0 + 194.0 * (q ** 0.94)
+            available_width = max(48.0, 2.0 * half_width - 44.0)
+            display_rows.append((line, y, available_width))
+
+        font_size = 34
+        font = tkfont.Font(root=self.root, family="Segoe UI", size=font_size, weight="bold")
+        self.name_font = font
+        while font_size > 8:
+            font.configure(size=font_size)
+            if all(font.measure(line) <= available for line, _y, available in display_rows):
+                break
+            font_size -= 1
+        font.configure(size=font_size)
+
+        y_values: list[float] = []
+        for i, (line, y, _available_width) in enumerate(display_rows):
+            y_values.append(y)
+            measured_width = font.measure(line)
+            group: list[int] = []
+            shadow_ids: list[int] = []
+            for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 2)):
+                shadow_id = self.canvas.create_text(
+                    TREE_CENTER_X + dx, y + dy, text="",
+                    fill="#17344e", font=font, anchor="center",
+                    state="hidden", tags="name_text",
+                )
+                shadow_ids.append(shadow_id)
+                group.append(shadow_id)
+            text_id = self.canvas.create_text(
+                TREE_CENTER_X, y, text="",
+                fill="#fff4cf", font=font, anchor="center",
+                state="hidden", tags="name_text",
+            )
+            group.append(text_id)
+
+            sparkle_ids: list[int] = []
+            if i % 2 == 0:
+                for side in (-1, 1):
+                    sparkle_id = self.canvas.create_text(
+                        TREE_CENTER_X + side * (measured_width / 2 + 10), y,
+                        text="✧", fill="#c4eaff",
+                        font=("Segoe UI Symbol", 9), state="hidden", tags="name_text",
+                    )
+                    sparkle_ids.append(sparkle_id)
+                    group.append(sparkle_id)
+
+            self.name_reveal_groups.append(group)
+            self.name_row_meta.append({
+                "y": y, "text": line, "main_id": text_id,
+                "shadow_ids": shadow_ids, "sparkle_ids": sparkle_ids,
+            })
+
+        self.name_reveal_cursor = 0
+        self.name_reveal_char_cursor = 0
+        self.name_reveal_elapsed = 0.0
+        self.name_row_pause_left = 0.0
+        self.name_finale_center = (TREE_CENTER_X, sum(y_values) / max(1, len(y_values)))
+        cx, cy = self.name_finale_center
+        self.name_finale_ring_ids = [
+            self.canvas.create_oval(
+                cx, cy, cx, cy, outline=color, width=width,
+                fill="", state="hidden", tags="name_fx",
+            )
+            for color, width in (("#fff0b4", 2), ("#9edfff", 2), ("#eac06a", 1))
+        ]
+        self.name_finale_star_ids = [
+            self.canvas.create_text(
+                cx, cy, text="✦" if i % 3 == 0 else "✧",
+                fill="#fff6d8", font=("Segoe UI Symbol", 10 + (i % 3) * 2, "bold"),
+                state="hidden", tags="name_fx",
+            )
+            for i in range(22)
+        ]
+        self.name_finale_angles = [i * math.tau / len(self.name_finale_star_ids)
+                                   for i in range(len(self.name_finale_star_ids))]
+        self.canvas.tag_raise("name_text")
+        self.canvas.tag_raise("name_fx")
+        self.canvas.tag_raise("star")
+        self.canvas.tag_raise("photos")
+        self.canvas.tag_raise("snowman")
+
+    def _clear_santa_flight(self) -> None:
+        self.santa_flight = None
+        self.canvas.delete("santa_sleigh")
+
+    def _spawn_santa_sleigh(self, y: float = 160.0) -> list[int]:
+        """Draw a detailed Santa Claus on a decorative sleigh pulled by Rudolph flying left-to-right."""
+        self.canvas.delete("santa_sleigh")
+        sx, sy = -140.0, y
+        ids: list[int] = []
+
+        # Glowing aura & layered stardust trail behind sleigh
+        ids.append(self.canvas.create_oval(
+            sx - 56, sy - 38, sx + 88, sy + 28,
+            fill="#1f4970", outline="", stipple="gray25", tags="santa_sleigh",
+        ))
+        for dx, dy, r, col in (
+            (-64, 5, 3.4, "#fff3b0"),
+            (-80, -3, 2.6, "#bfeaff"),
+            (-96, 7, 3.0, "#ffe066"),
+            (-112, -1, 2.2, "#ffd8a8"),
+            (-126, 5, 1.8, "#ffffff"),
+            (-54, -8, 2.2, "#ffffff"),
+        ):
+            ids.append(self.canvas.create_oval(
+                sx + dx - r, sy + dy - r, sx + dx + r, sy + dy + r,
+                fill=col, outline="", tags="santa_sleigh",
+            ))
+
+        # Sleigh runners (golden curved rails + decorative struts + curl tips)
+        ids.append(self.canvas.create_line(
+            sx - 50, sy + 19, sx + 22, sy + 19, sx + 32, sy + 11, sx + 29, sy + 6,
+            fill="#ffd45f", width=2.8, smooth=True, capstyle=tk.ROUND, tags="santa_sleigh",
+        ))
+        ids.append(self.canvas.create_line(
+            sx - 50, sy + 19, sx - 55, sy + 14, sx - 51, sy + 10,
+            fill="#ffe89e", width=2.0, smooth=True, capstyle=tk.ROUND, tags="santa_sleigh",
+        ))
+        for strut_x in (-36, -12, 10):
+            ids.append(self.canvas.create_line(
+                sx + strut_x, sy + 19, sx + strut_x + 4, sy + 10,
+                fill="#eab64d", width=2.1, tags="santa_sleigh",
+            ))
+
+        # Gift sack & colorful wrapped gifts stacked in back of sleigh
+        ids.append(self.canvas.create_oval(
+            sx - 46, sy - 14, sx - 15, sy + 11,
+            fill="#8f2438", outline="#f7d58b", width=1.2, tags="santa_sleigh",
+        ))
+        ids.append(self.canvas.create_line(
+            sx - 34, sy - 12, sx - 25, sy - 12,
+            fill="#ffd45f", width=2.4, capstyle=tk.ROUND, tags="santa_sleigh",
+        ))
+        ids.append(self.canvas.create_oval(
+            sx - 35, sy - 17, sx - 25, sy - 10,
+            fill="#b8324a", outline="#f7d58b", width=1.0, tags="santa_sleigh",
+        ))
+        # Blue & gold present peeking out
+        ids.append(self.canvas.create_rectangle(
+            sx - 23, sy - 11, sx - 11, sy + 3,
+            fill="#2b6cb0", outline="#ffe8a3", width=0.9, tags="santa_sleigh",
+        ))
+        ids.append(self.canvas.create_line(
+            sx - 17, sy - 11, sx - 17, sy + 3,
+            fill="#ffe066", width=1.4, tags="santa_sleigh",
+        ))
+        ids.append(self.canvas.create_line(
+            sx - 23, sy - 4, sx - 11, sy - 4,
+            fill="#ffe066", width=1.4, tags="santa_sleigh",
+        ))
+
+        # Sleigh body + gold trim + festive lantern at front
+        ids.append(self.canvas.create_polygon(
+            sx - 50, sy - 3, sx - 39, sy + 12, sx + 19, sy + 12,
+            sx + 28, sy - 2, sx + 11, sy + 2, sx - 28, sy + 2,
+            fill="#b52238", outline="#ffe29a", width=1.4, smooth=True, tags="santa_sleigh",
+        ))
+        ids.append(self.canvas.create_line(
+            sx - 44, sy + 6, sx + 18, sy + 6,
+            fill="#ffd45f", width=1.3, tags="santa_sleigh",
+        ))
+        # Front sleigh lantern
+        ids.append(self.canvas.create_oval(
+            sx + 23, sy - 9, sx + 31, sy - 1,
+            fill="#ffe58f", outline="#fff9db", width=1.0, tags="santa_sleigh",
+        ))
+
+        # Santa coat, fur trim, belt, boots
+        ids.append(self.canvas.create_oval(
+            sx - 19, sy - 17, sx + 5, sy + 4,
+            fill="#d92b43", outline="#ffffff", width=1.1, tags="santa_sleigh",
+        ))
+        ids.append(self.canvas.create_line(
+            sx - 17, sy - 5, sx + 4, sy - 5,
+            fill="#221c24", width=2.5, tags="santa_sleigh",
+        ))
+        ids.append(self.canvas.create_rectangle(
+            sx - 9, sy - 7, sx - 4, sy - 3,
+            fill="#ffd45f", outline="#fff6cc", width=0.7, tags="santa_sleigh",
+        ))
+        ids.append(self.canvas.create_line(
+            sx - 15, sy - 15, sx - 10, sy + 2,
+            fill="#ffffff", width=2.2, capstyle=tk.ROUND, tags="santa_sleigh",
+        ))
+        # Santa waving/dropping arm + cuff + mitten
+        ids.append(self.canvas.create_line(
+            sx - 4, sy - 9, sx + 9, sy - 18,
+            fill="#d92b43", width=4.4, capstyle=tk.ROUND, tags="santa_sleigh",
+        ))
+        ids.append(self.canvas.create_oval(
+            sx + 6, sy - 21, sx + 13, sy - 14,
+            fill="#ffffff", outline="#e8f4fc", width=0.7, tags="santa_sleigh",
+        ))
+        ids.append(self.canvas.create_oval(
+            sx + 10, sy - 22, sx + 15, sy - 17,
+            fill="#c9243b", outline="", tags="santa_sleigh",
+        ))
+        # Santa head, rosy cheeks, eyes, mustache & full beard
+        ids.append(self.canvas.create_oval(
+            sx - 13, sy - 28, sx + 1, sy - 14,
+            fill="#ffd7ba", outline="", tags="santa_sleigh",
+        ))
+        ids.append(self.canvas.create_oval(
+            sx - 5, sy - 23, sx - 2, sy - 20,
+            fill="#f29b9b", outline="", tags="santa_sleigh",
+        ))
+        ids.append(self.canvas.create_oval(
+            sx - 4, sy - 26, sx - 2, sy - 24,
+            fill="#1c2733", outline="", tags="santa_sleigh",
+        ))
+        ids.append(self.canvas.create_oval(
+            sx - 13, sy - 20, sx + 3, sy - 9,
+            fill="#ffffff", outline="#e6f2fa", width=0.8, tags="santa_sleigh",
+        ))
+        ids.append(self.canvas.create_line(
+            sx - 8, sy - 20, sx, sy - 19,
+            fill="#f7fcff", width=2.0, capstyle=tk.ROUND, tags="santa_sleigh",
+        ))
+        # Santa hat + white fur band + pom-pom
+        ids.append(self.canvas.create_polygon(
+            sx - 14, sy - 25, sx + 1, sy - 25, sx - 13, sy - 37,
+            fill="#d92b43", outline="", tags="santa_sleigh",
+        ))
+        ids.append(self.canvas.create_rectangle(
+            sx - 14, sy - 27, sx + 2, sy - 22,
+            fill="#ffffff", outline="", tags="santa_sleigh",
+        ))
+        ids.append(self.canvas.create_oval(
+            sx - 17, sy - 39, sx - 10, sy - 32,
+            fill="#ffffff", outline="#e6f2fa", width=0.7, tags="santa_sleigh",
+        ))
+
+        # Reins & golden harness bells connecting sleigh to reindeer
+        ids.append(self.canvas.create_line(
+            sx + 21, sy + 1, sx + 64, sy - 7,
+            fill="#ffe49e", width=1.3, tags="santa_sleigh",
+        ))
+        ids.append(self.canvas.create_line(
+            sx + 24, sy + 4, sx + 66, sy - 4,
+            fill="#ffd45f", width=1.0, tags="santa_sleigh",
+        ))
+
+        # Reindeer body, shading, legs, tail, head, eye, multi-point antlers & red nose
+        rx, ry = sx + 68, sy - 2
+        ids.append(self.canvas.create_line(
+            rx - 14, ry - 2, rx - 21, ry - 7,
+            fill="#9c6638", width=2.2, capstyle=tk.ROUND, tags="santa_sleigh",
+        ))
+        ids.append(self.canvas.create_line(
+            rx - 10, ry + 6, rx - 16, ry + 17,
+            fill="#9c6638", width=2.4, capstyle=tk.ROUND, tags="santa_sleigh",
+        ))
+        ids.append(self.canvas.create_line(
+            rx - 5, ry + 6, rx - 8, ry + 16,
+            fill="#87552b", width=2.0, capstyle=tk.ROUND, tags="santa_sleigh",
+        ))
+        ids.append(self.canvas.create_line(
+            rx + 9, ry + 6, rx + 17, ry + 16,
+            fill="#9c6638", width=2.4, capstyle=tk.ROUND, tags="santa_sleigh",
+        ))
+        ids.append(self.canvas.create_line(
+            rx + 5, ry + 6, rx + 10, ry + 15,
+            fill="#87552b", width=2.0, capstyle=tk.ROUND, tags="santa_sleigh",
+        ))
+        ids.append(self.canvas.create_oval(
+            rx - 14, ry - 5, rx + 14, ry + 8,
+            fill="#b37844", outline="#e2b484", width=0.9, tags="santa_sleigh",
+        ))
+        # Festive collar + gold bell on reindeer
+        ids.append(self.canvas.create_line(
+            rx + 8, ry - 3, rx + 12, ry + 5,
+            fill="#d92b43", width=2.4, tags="santa_sleigh",
+        ))
+        ids.append(self.canvas.create_oval(
+            rx + 9, ry + 3, rx + 14, ry + 8,
+            fill="#ffd45f", outline="#fff6cc", width=0.7, tags="santa_sleigh",
+        ))
+        ids.append(self.canvas.create_oval(
+            rx + 8, ry - 14, rx + 22, ry - 3,
+            fill="#bd814c", outline="", tags="santa_sleigh",
+        ))
+        ids.append(self.canvas.create_oval(
+            rx + 15, ry - 11, rx + 17.5, ry - 8.5,
+            fill="#19232e", outline="", tags="santa_sleigh",
+        ))
+        # Branched antlers
+        ids.append(self.canvas.create_line(
+            rx + 12, ry - 13, rx + 9, ry - 23, rx + 5, ry - 26,
+            fill="#f3dfb9", width=1.6, tags="santa_sleigh",
+        ))
+        ids.append(self.canvas.create_line(
+            rx + 10, ry - 19, rx + 6, ry - 20,
+            fill="#f3dfb9", width=1.3, tags="santa_sleigh",
+        ))
+        ids.append(self.canvas.create_line(
+            rx + 15, ry - 13, rx + 17, ry - 23, rx + 21, ry - 26,
+            fill="#f3dfb9", width=1.6, tags="santa_sleigh",
+        ))
+        ids.append(self.canvas.create_line(
+            rx + 16, ry - 19, rx + 20, ry - 20,
+            fill="#f3dfb9", width=1.3, tags="santa_sleigh",
+        ))
+        # Rudolph glowing red nose + shine
+        ids.append(self.canvas.create_oval(
+            rx + 20, ry - 11, rx + 26, ry - 5,
+            fill="#ff3b5c", outline="#ffd6de", width=0.8, tags="santa_sleigh",
+        ))
+        ids.append(self.canvas.create_oval(
+            rx + 21.5, ry - 10, rx + 23.2, ry - 8.3,
+            fill="#ffffff", outline="", tags="santa_sleigh",
+        ))
+        return ids
+
+    def _draw_photos(self) -> None:
+        self.canvas.delete("photos")
+        self._clear_santa_flight()
+        self.photo_refs.clear()
+        self.photo_fall_records.clear()
+        if not self.photo_paths:
+            return
+
+        selected = self.photo_paths[:MAX_PHOTOS]
+        count = max(1, len(selected))
+        max_photo_width, max_photo_height = 64, 76
+        rnd = random.Random(int(time.time() * 1000) % 999983)
+        santa_y = 160.0
+        prepared: list[dict[str, object]] = []
+
+        for index, path in enumerate(selected):
+            try:
+                photo = self._load_photo(
+                    path, max_width=max_photo_width, max_height=max_photo_height,
+                )
+            except Exception as exc:
+                messagebox.showerror(
+                    "Không mở được ảnh",
+                    f"Không thể mở ảnh:\n{Path(path).name}\n\n{exc}",
+                    parent=self.root,
+                )
+                continue
+
+            self.photo_refs.append(photo)
+            photo_width = int(photo.width())
+            photo_height = int(photo.height())
+
+            q = 0.24 + 0.52 * (index / max(1, count - 1))
+            target_y = TREE_TOP + q * (TREE_BOTTOM - TREE_TOP)
+            half_width = 8 + 194 * (q ** 0.94)
+            side = -1 if index % 2 == 0 else 1
+            target_x = TREE_CENTER_X + side * half_width * rnd.uniform(0.42, 0.65)
+            target_x = max(18, min(WIDTH - photo_width - 18, target_x - photo_width / 2))
+            target_y -= photo_height / 2
+
+            drop_x = max(55.0, min(WIDTH - 55.0, target_x + photo_width / 2 + rnd.uniform(-35.0, 35.0)))
+            prepared.append({
+                "index": index,
+                "path": str(path),
+                "photo": photo,
+                "width": photo_width,
+                "height": photo_height,
+                "target_x": float(target_x),
+                "target_y": float(target_y),
+                "drop_x": float(drop_x),
+                "phase": rnd.uniform(0, math.tau),
+                "bob": rnd.uniform(0.7, 1.6),
+                "duration": rnd.uniform(2.4, 3.3),
+            })
+
+        if not prepared:
+            return
+
+        # Sort drop order from left to right so Santa drops each photo as he flies across
+        prepared.sort(key=lambda item: float(item["drop_x"]))
+        santa_ids = self._spawn_santa_sleigh(santa_y)
+        self.santa_flight = {
+            "ids": santa_ids,
+            "x": -140.0,
+            "base_y": santa_y,
+            "speed": 215.0,
+            "pending": prepared,
+        }
+        self.canvas.tag_raise("santa_sleigh")
+
+    def _show_photo_popup(self, path: str) -> None:
+        path = str(path)
+        if self.photo_popup is not None:
+            try:
+                if self.photo_popup.winfo_exists():
+                    if self.photo_popup_path == path:
+                        self.photo_popup.lift()
+                        self.photo_popup.focus_force()
+                        return
+                    self._close_photo_popup()
+            except tk.TclError:
+                self.photo_popup = None
+
+        try:
+            preview = self._load_photo(path, max_width=900, max_height=650)
+        except Exception as exc:
+            messagebox.showerror(
+                "Không mở được ảnh",
+                f"Không thể mở ảnh:\n{Path(path).name}\n\n{exc}",
+                parent=self.root,
+            )
+            return
+
+        popup = tk.Toplevel(self.root)
+        popup.title(f"Xem ảnh - {Path(path).name}")
+        popup.configure(bg="#071321")
+        popup.resizable(False, False)
+        popup.transient(self.root)
+        self.photo_popup = popup
+        self.photo_popup_path = path
+        self.photo_popup_image = preview
+
+        shell = tk.Frame(
+            popup, bg="#071321", padx=12, pady=12,
+            highlightthickness=1, highlightbackground="#41617e",
+        )
+        shell.pack(fill="both", expand=True)
+        image_label = tk.Label(shell, image=preview, bg="#071321", bd=0)
+        image_label.pack(pady=(0, 10))
+
+        footer = tk.Frame(shell, bg="#071321")
+        footer.pack(fill="x")
+        tk.Label(
+            footer, text=Path(path).name, bg="#071321", fg="#a9c8df",
+            font=("Segoe UI", 8), anchor="w",
+        ).pack(side="left", fill="x", expand=True)
+        tk.Button(
+            footer, text="ĐÓNG ẢNH", command=self._close_photo_popup,
+            bg="#c7eaff", fg="#0a1b2e", activebackground="#e3f5ff",
+            relief="flat", bd=0, font=("Segoe UI", 9, "bold"),
+            cursor="hand2", padx=14, pady=6,
+        ).pack(side="right")
+
+        popup.bind("<Escape>", lambda _event: self._close_photo_popup())
+        popup.protocol("WM_DELETE_WINDOW", self._close_photo_popup)
+        popup.update_idletasks()
+        win_w = popup.winfo_reqwidth()
+        win_h = popup.winfo_reqheight()
+        screen_w = popup.winfo_screenwidth()
+        screen_h = popup.winfo_screenheight()
+        x = max(0, (screen_w - win_w) // 2)
+        y = max(0, (screen_h - win_h) // 2)
+        popup.geometry(f"{win_w}x{win_h}+{x}+{y}")
+        popup.lift()
+        popup.focus_force()
+
+    def _close_photo_popup(self) -> None:
+        popup = self.photo_popup
+        self.photo_popup = None
+        self.photo_popup_path = None
+        self.photo_popup_image = None
+        if popup is not None:
+            try:
+                if popup.winfo_exists():
+                    popup.destroy()
+            except tk.TclError:
+                pass
+
+    def _get_current_letter_text(self) -> str:
+        editor = self.letter_editor
+        if editor is not None:
+            try:
+                if editor.winfo_exists():
+                    return editor.get("1.0", "end-1c")
+            except tk.TclError:
+                pass
+        return self.letter_text
+
+    def _save_and_close_letter_popup(self) -> None:
+        self.letter_text = self._get_current_letter_text()
+        saved_state = self._export_saved_state()
+        self.root._saved_tree_state = saved_state
+        if hasattr(self.root, "_password_gate") and self.root._password_gate is not None:
+            self.root._password_gate.saved_tree_state = saved_state
+        self._close_letter_popup()
+
+    def _close_letter_popup(self) -> None:
+        popup = self.letter_popup
+        self.letter_popup = None
+        self.letter_editor = None
+        if popup is not None:
+            try:
+                if popup.winfo_exists():
+                    popup.destroy()
+            except tk.TclError:
+                pass
+
+    def open_star_letter(self) -> None:
+        """Open an editable Christmas letter when clicking the star on top of the tree."""
+        if self.letter_popup is not None:
+            try:
+                if self.letter_popup.winfo_exists():
+                    self.letter_popup.lift()
+                    self.letter_popup.focus_force()
+                    if self.letter_editor is not None:
+                        self.letter_editor.focus_set()
+                    return
+            except tk.TclError:
+                self.letter_popup = None
+                self.letter_editor = None
+
+        popup = tk.Toplevel(self.root)
+        popup.title("Bức thư từ ngôi sao Noel")
+        popup.configure(bg="#091628")
+        popup.resizable(False, False)
+        popup.transient(self.root)
+        self.letter_popup = popup
+
+        shell = tk.Frame(
+            popup, bg="#102138", padx=16, pady=14,
+            highlightthickness=1, highlightbackground="#5d8ab5",
+        )
+        shell.pack(fill="both", expand=True)
+
+        tk.Label(
+            shell, text="✦  BỨC THƯ GIÁNG SINH  ✦",
+            bg="#102138", fg="#fff2c6", font=("Segoe UI", 13, "bold"),
+        ).pack(anchor="w")
+        tk.Label(
+            shell, text="Bạn có thể tự do điền và chỉnh sửa nội dung bức thư bên dưới:",
+            bg="#102138", fg="#b7daf5", font=("Segoe UI", 9),
+        ).pack(anchor="w", pady=(2, 10))
+
+        paper = tk.Frame(
+            shell, bg="#fff9e8", padx=10, pady=8,
+            highlightthickness=1, highlightbackground="#e6c884",
+        )
+        paper.pack(fill="both", expand=True)
+
+        editor = tk.Text(
+            paper, width=44, height=11, wrap="word",
+            bg="#fff9e8", fg="#1c2a3a", insertbackground="#1c2a3a",
+            relief="flat", bd=0, font=("Segoe UI", 11),
+            padx=4, pady=4, undo=True,
+        )
+        editor.pack(fill="both", expand=True)
+        editor.insert("1.0", self.letter_text)
+        editor.focus_set()
+        self.letter_editor = editor
+
+        footer = tk.Frame(shell, bg="#102138")
+        footer.pack(fill="x", pady=(12, 0))
+        tk.Label(
+            footer, text="Nội dung sẽ được lưu khi đóng thư",
+            bg="#102138", fg="#96bcd9", font=("Segoe UI", 8),
+        ).pack(side="left")
+        tk.Button(
+            footer, text="LƯU & ĐÓNG THƯ", command=self._save_and_close_letter_popup,
+            bg="#ffe08a", fg="#162232", activebackground="#fff0bd",
+            activeforeground="#162232", relief="flat", bd=0,
+            font=("Segoe UI", 9, "bold"), cursor="hand2", padx=14, pady=6,
+        ).pack(side="right")
+
+        popup.protocol("WM_DELETE_WINDOW", self._save_and_close_letter_popup)
+        popup.update_idletasks()
+        win_w = popup.winfo_reqwidth()
+        win_h = popup.winfo_reqheight()
+        screen_w = popup.winfo_screenwidth()
+        screen_h = popup.winfo_screenheight()
+        x = max(0, (screen_w - win_w) // 2)
+        y = max(0, (screen_h - win_h) // 2)
+        popup.geometry(f"{win_w}x{win_h}+{x}+{y}")
+        popup.lift()
+        popup.focus_force()
+        editor.focus_set()
+
+    def _open_star_letter_under_cursor(self, mx: float, my: float) -> bool:
+        if not self.star_traveler_landed:
+            return False
+        current_items = self.canvas.find_withtag("current")
+        for item_id in reversed(current_items):
+            if "star_interactive" in self.canvas.gettags(item_id):
+                self.open_star_letter()
+                return True
+        if math.hypot(mx - TREE_CENTER_X, my - 207.0) <= 44.0:
+            self.open_star_letter()
+            return True
+        return False
+
+    def _open_photo_under_cursor(self) -> bool:
+        current_items = self.canvas.find_withtag("current")
+        if not current_items:
+            return False
+        current_id = current_items[-1]
+        tags = set(self.canvas.gettags(current_id))
+        if "photo_interactive" not in tags:
+            return False
+        for record in self.photo_fall_records:
+            if current_id in (int(record["outer"]), int(record["inner"]), int(record["image"])):
+                self._show_photo_popup(str(record["path"]))
+                return True
+        return False
+
+    def _release_photo_from_santa(self, item: dict[str, object], santa_x: float, santa_y: float) -> None:
+        photo = item["photo"]
+        photo_width = int(item["width"])
+        photo_height = int(item["height"])
+        index = int(item["index"])
+        pad = 4
+        start_x = max(10.0, min(WIDTH - photo_width - 10.0, santa_x - photo_width / 2 - 22.0))
+        start_y = santa_y + 10.0
+
+        outer_id = self.canvas.create_rectangle(
+            start_x - pad - 3, start_y - pad - 3,
+            start_x + photo_width + pad + 3, start_y + photo_height + pad + 3,
+            fill="#7a5725", outline="#ffe4a1", width=2,
+            tags=("photos", "photo_interactive", f"photo_{index}"),
+        )
+        inner_id = self.canvas.create_rectangle(
+            start_x - pad, start_y - pad,
+            start_x + photo_width + pad, start_y + photo_height + pad,
+            fill="#101b2b", outline="#fff4d6", width=1,
+            tags=("photos", "photo_interactive", f"photo_{index}"),
+        )
+        image_id = self.canvas.create_image(
+            start_x, start_y, image=photo, anchor="nw",
+            tags=("photos", "photo_interactive", f"photo_{index}"),
+        )
+        self.photo_fall_records.append({
+            "outer": outer_id, "inner": inner_id, "image": image_id,
+            "x": float(start_x), "y": float(start_y),
+            "start_x": float(start_x), "start_y": float(start_y),
+            "target_x": float(item["target_x"]), "target_y": float(item["target_y"]),
+            "width": photo_width, "height": photo_height,
+            "path": str(item["path"]), "photo_tag": f"photo_{index}",
+            "progress": 0.0, "duration": float(item["duration"]),
+            "settled": False, "phase": float(item["phase"]),
+            "bob": float(item["bob"]),
+        })
+        self.canvas.tag_raise("photos")
+        if self.santa_flight is not None:
+            self.canvas.tag_raise("santa_sleigh")
+
+    def _update_santa_flight(self, dt: float) -> None:
+        flight = self.santa_flight
+        if flight is None:
+            return
+        speed = float(flight["speed"])
+        prev_x = float(flight["x"])
+        new_x = prev_x + speed * dt
+        dx = new_x - prev_x
+        bob_y = math.sin(self.t * 4.5) * 6.5
+        prev_bob = float(flight.get("last_bob", 0.0))
+        dy = bob_y - prev_bob
+        flight["x"] = new_x
+        flight["last_bob"] = bob_y
+        cur_y = float(flight["base_y"]) + bob_y
+
+        for item_id in flight["ids"]:
+            self.canvas.move(int(item_id), dx, dy)
+
+        pending = flight["pending"]
+        remaining: list[dict[str, object]] = []
+        for item in pending:
+            if new_x >= float(item["drop_x"]):
+                self._release_photo_from_santa(item, new_x, cur_y)
+            else:
+                remaining.append(item)
+        flight["pending"] = remaining
+
+        if new_x > WIDTH + 170.0:
+            for item in remaining:
+                self._release_photo_from_santa(item, WIDTH - 60.0, cur_y)
+            self._clear_santa_flight()
+
+    def _update_falling_photos(self, frame_dt: float) -> None:
+        dt = min(0.08, max(0.0, frame_dt))
+        self._update_santa_flight(dt)
+        if not self.photo_fall_records:
+            return
+        for record in self.photo_fall_records:
+            if not bool(record["settled"]):
+                progress = min(1.0, float(record["progress"]) + dt / float(record["duration"]))
+                record["progress"] = progress
+                eased = progress * progress * (3.0 - 2.0 * progress)
+                sx, sy = float(record["start_x"]), float(record["start_y"])
+                tx, ty = float(record["target_x"]), float(record["target_y"])
+                arc = math.sin(progress * math.pi) * 26.0
+                x = sx + (tx - sx) * eased + math.sin(self.t * 1.7 + float(record["phase"])) * 2.0
+                y = sy + (ty - sy) * eased - arc
+                if progress >= 1.0:
+                    record["settled"] = True
+                    x, y = tx, ty
+            else:
+                x = float(record["target_x"]) + math.sin(
+                    self.t * 0.9 + float(record["phase"])
+                ) * 1.2
+                y = float(record["target_y"]) + math.sin(
+                    self.t * 1.7 + float(record["phase"])
+                ) * float(record["bob"])
+
+            width = float(record["width"])
+            height = float(record["height"])
+            pad = 4
+            self.canvas.coords(
+                int(record["outer"]), x - pad - 3, y - pad - 3,
+                x + width + pad + 3, y + height + pad + 3,
+            )
+            self.canvas.coords(
+                int(record["inner"]), x - pad, y - pad,
+                x + width + pad, y + height + pad,
+            )
+            self.canvas.coords(int(record["image"]), x, y)
+            record["x"], record["y"] = x, y
+
+    @staticmethod
+    def _load_photo(path: str, max_width: int = 112, max_height: int = 122):
+        if PIL_AVAILABLE:
+            with Image.open(path) as source:
+                fitted = ImageOps.contain(
+                    source.convert("RGBA"),
+                    (max_width, max_height),
+                    method=Image.Resampling.LANCZOS,
+                )
+            return ImageTk.PhotoImage(fitted)
+
+        ext = Path(path).suffix.lower()
+        if ext in (".png", ".gif", ".ppm", ".pgm"):
+            image = tk.PhotoImage(file=path)
+            factor = max(
+                1,
+                math.ceil(image.width() / max_width),
+                math.ceil(image.height() / max_height),
+            )
+            return image.subsample(factor, factor)
+        raise RuntimeError("Ảnh JPG cần Pillow. Cài bằng: python -m pip install pillow")
+
+    # ----- Mouse particle interaction --------------------------------------
+    def _start_particle_drag(self, event) -> None:
+        mx, my = float(event.x), float(event.y)
+        if self._open_star_letter_under_cursor(mx, my):
+            return
+        if self._open_photo_under_cursor():
+            return
+        self.drag_mouse_x, self.drag_mouse_y = mx, my
+        radius_sq = 92.0 * 92.0
+        nearby: list[tuple[float, dict[str, object]]] = []
+
+        for particle in self.tree_particle_records:
+            if not particle.get("visible", False):
+                continue
+            dx = float(particle["x"]) - mx
+            dy = float(particle["y"]) - my
+            distance_sq = dx * dx + dy * dy
+            if distance_sq <= radius_sq:
+                nearby.append((distance_sq, particle))
+
+        if not nearby:
+            for particle in self.tree_particle_records:
+                if not particle.get("visible", False):
+                    continue
+                dx = float(particle["x"]) - mx
+                dy = float(particle["y"]) - my
+                distance_sq = dx * dx + dy * dy
+                if distance_sq <= 155.0 * 155.0:
+                    nearby.append((distance_sq, particle))
+            nearby.sort(key=lambda pair: pair[0])
+            nearby = nearby[:24]
+        else:
+            nearby.sort(key=lambda pair: pair[0])
+            nearby = nearby[:260]
+
+        if not nearby:
+            self.dragging = False
+            if my < 360:
+                self.launch_firework(mx, my)
+            return
+
+        self.dragging = True
+        for _distance_sq, particle in nearby:
+            particle["grabbed"] = True
+            particle["grab_dx"] = float(particle["x"]) - mx
+            particle["grab_dy"] = float(particle["y"]) - my
+            if not particle["active"]:
+                particle["active"] = True
+                self.drag_particles.append(particle)
+            self.canvas.itemconfigure(int(particle["id"]), fill="#ffffff")
+        self.canvas.configure(cursor="fleur")
+
+    def _move_particle_drag(self, event) -> None:
+        if not self.dragging:
+            return
+        self.drag_mouse_x = float(event.x)
+        self.drag_mouse_y = float(event.y)
+
+    def _end_particle_drag(self, _event=None) -> None:
+        if not self.dragging:
+            return
+        self.dragging = False
+        for particle in self.drag_particles:
+            particle["grabbed"] = False
+        self.canvas.configure(cursor="")
+
+    def _update_drag_particles(self, frame_dt: float) -> None:
+        if not self.drag_particles:
+            return
+
+        step = max(0.25, min(2.0, frame_dt * 30.0))
+        spring = 0.17 * step
+        damping = 0.76 ** step
+        still_moving: list[dict[str, object]] = []
+
+        for particle in self.drag_particles:
+            if particle["grabbed"] and self.dragging:
+                target_x = self.drag_mouse_x + float(particle["grab_dx"])
+                target_y = self.drag_mouse_y + float(particle["grab_dy"])
+            else:
+                target_x = float(particle["base_x"])
+                target_y = float(particle["base_y"])
+
+            x = float(particle["x"])
+            y = float(particle["y"])
+            vx = float(particle["vx"])
+            vy = float(particle["vy"])
+            vx = (vx + (target_x - x) * spring) * damping
+            vy = (vy + (target_y - y) * spring) * damping
+            x += vx * step
+            y += vy * step
+
+            particle["x"], particle["y"] = x, y
+            particle["vx"], particle["vy"] = vx, vy
+            size = float(particle["size"])
+            self.canvas.coords(
+                int(particle["id"]), x - size, y - size, x + size, y + size,
+            )
+
+            home_x = float(particle["base_x"])
+            home_y = float(particle["base_y"])
+            if (not particle["grabbed"] and
+                    abs(x - home_x) < 0.45 and abs(y - home_y) < 0.45 and
+                    abs(vx) < 0.18 and abs(vy) < 0.18):
+                particle["x"], particle["y"] = home_x, home_y
+                particle["vx"], particle["vy"] = 0.0, 0.0
+                particle["active"] = False
+                self.canvas.coords(
+                    int(particle["id"]),
+                    home_x - size, home_y - size, home_x + size, home_y + size,
+                )
+                self.canvas.itemconfigure(
+                    int(particle["id"]), fill=str(particle["color"]),
+                )
+            else:
+                still_moving.append(particle)
+
+        self.drag_particles = still_moving
+
+    # ----- Snow -------------------------------------------------------------
+    def _draw_snow(self) -> None:
+        rnd = random.Random(741)
+        glyphs = ("✣", "✦", "❄", "✧", "·")
+        for _ in range(SNOW_COUNT):
+            x = rnd.uniform(4, WIDTH - 4)
+            y = rnd.uniform(-HEIGHT, 710)
+            size = rnd.choice((8, 9, 10, 12, 14))
+            glyph = rnd.choice(glyphs)
+            color = rnd.choice(SNOW_COLORS)
+            item = self.canvas.create_text(
+                x, y, text=glyph, fill=color,
+                font=("Segoe UI Symbol", size), tags="falling_snow",
+            )
+            self.snow_items.append({
+                "id": item,
+                "x": float(x),
+                "y": float(y),
+                "speed": rnd.uniform(0.7, 2.5),
+                "drift": rnd.uniform(0.25, 1.15),
+                "phase": rnd.uniform(0, math.tau),
+                "size": size,
+            })
+
+    def _draw_hud(self) -> None:
+        self.hud = self.canvas.create_text(
+            WIDTH - 12, HEIGHT - 9, anchor="se",
+            text="SPACE: dừng | F: pháo hoa | R: tuyết mới",
+            fill="#6f8ba7", font=("Segoe UI", 8),
+        )
+
+    def _advance_name_reveal(self, frame_dt: float) -> None:
+        if not self.name_reveal_groups:
+            return
+
+        if self.name_reveal_cursor < len(self.name_row_meta):
+            if self.name_row_pause_left > 0.0:
+                self.name_row_pause_left = max(0.0, self.name_row_pause_left - frame_dt)
+            else:
+                self.name_reveal_elapsed += min(frame_dt, 0.08)
+                steps = 0
+                while (self.name_reveal_elapsed >= self.name_reveal_interval and
+                       self.name_reveal_cursor < len(self.name_row_meta) and
+                       steps < 3):
+                    self.name_reveal_elapsed -= self.name_reveal_interval
+                    row = self.name_row_meta[self.name_reveal_cursor]
+                    full_text = str(row["text"])
+                    self.name_reveal_char_cursor += 1
+                    partial = full_text[:self.name_reveal_char_cursor]
+
+                    for shadow_id in row["shadow_ids"]:
+                        self.canvas.itemconfigure(
+                            int(shadow_id), text=partial, state="normal",
+                        )
+                    self.canvas.itemconfigure(
+                        int(row["main_id"]), text=partial, state="normal",
+                    )
+                    steps += 1
+
+                    if self.name_reveal_char_cursor >= len(full_text):
+                        for sparkle_id in row["sparkle_ids"]:
+                            self.canvas.itemconfigure(int(sparkle_id), state="normal")
+                        self.name_reveal_cursor += 1
+                        self.name_reveal_char_cursor = 0
+                        self.name_row_pause_left = 0.10
+                        self.name_reveal_elapsed = 0.0
+                        break
+
+        if (self.name_reveal_cursor >= len(self.name_reveal_groups) and
+                not self.name_finale_started):
+            self.name_finale_started = True
+            self.name_finale_active = True
+            self.name_finale_elapsed = 0.0
+            self.launch_firework(TREE_CENTER_X, 175)
+
+        if self.name_finale_active:
+            self.name_finale_elapsed += frame_dt
+            progress = min(1.0, self.name_finale_elapsed / 1.05)
+            cx, cy = self.name_finale_center
+            max_radius = 118.0
+            for i, ring_id in enumerate(self.name_finale_ring_ids):
+                radius = 8.0 + progress * (max_radius - i * 20.0)
+                self.canvas.coords(
+                    ring_id, cx - radius, cy - radius * 0.36,
+                    cx + radius, cy + radius * 0.36,
+                )
+                self.canvas.itemconfigure(ring_id, state="normal")
+            for i, star_id in enumerate(self.name_finale_star_ids):
+                angle = self.name_finale_angles[i]
+                radius = 14.0 + progress * (72.0 + (i % 4) * 13.0)
+                x = cx + math.cos(angle) * radius
+                y = cy + math.sin(angle) * radius * 0.56
+                self.canvas.coords(star_id, x, y)
+                self.canvas.itemconfigure(star_id, state="normal")
+            if progress >= 1.0:
+                self.canvas.itemconfigure("name_fx", state="hidden")
+                self.name_finale_active = False
+
+    # ----- Animation loop ---------------------------------------------------
+    def _toggle_pause(self, _event=None) -> None:
+        self.paused = not self.paused
+
+    def _restart_snow(self, _event=None) -> None:
+        rnd = random.Random(int(time.time() * 1000) % 999983)
+        for flake in self.snow_items:
+            x = rnd.uniform(4, WIDTH - 4)
+            y = rnd.uniform(-HEIGHT, 0)
+            flake["x"], flake["y"] = x, y
+            self.canvas.coords(flake["id"], x, y)
+
+    def tick(self) -> None:
+        if self.closing:
+            return
+        now = time.perf_counter()
+        frame_dt = max(1e-5, now - self.last_frame)
+        self.last_frame = now
+        self.fps = (1.0 / frame_dt) if self.fps <= 0 else self.fps * 0.88 + (1.0 / frame_dt) * 0.12
+
+        if not self.paused:
+            self.t += min(frame_dt, 0.08)
+            self.frame_number += 1
+            self._advance_tree_reveal(frame_dt)
+            self._advance_name_reveal(frame_dt)
+            self._update_falling_photos(frame_dt)
+            self._update_fireworks(frame_dt)
+            for flake in self.snow_items:
+                item = int(flake["id"])
+                x = float(flake["x"])
+                y = float(flake["y"])
+                phase = float(flake["phase"])
+                speed = float(flake["speed"])
+                drift = float(flake["drift"])
+                x += math.sin(self.t * 0.8 + phase) * drift
+                y += speed * (frame_dt * 30.0)
+                if y > HEIGHT - 95:
+                    y = random.uniform(-90, -8)
+                    x = random.uniform(5, WIDTH - 5)
+                if x < -10:
+                    x = WIDTH + 8
+                elif x > WIDTH + 10:
+                    x = -8
+                flake["x"], flake["y"] = x, y
+                self.canvas.coords(item, x, y)
+
+            if self.frame_number % 3 == 0:
+                for item, phase, base in self.twinkle_items:
+                    value = 0.70 + 0.30 * (0.5 + 0.5 * math.sin(self.t * 2.8 + phase))
+                    if value > 0.91:
+                        color = "#ffffff"
+                    elif value > 0.82:
+                        color = "#c8edff"
+                    else:
+                        color = base
+                    self.canvas.itemconfigure(item, fill=color)
+
+                for bulb, phase, base_color in self.fairy_lights:
+                    blink = 0.5 + 0.5 * math.sin(self.t * 3.4 + phase)
+                    self.canvas.itemconfigure(
+                        bulb, fill="#ffffff" if blink > 0.86 else base_color,
+                    )
+
+            glow = 0.5 + 0.5 * math.sin(self.t * 2.2)
+            if self.star_traveler_landed:
+                self.canvas.itemconfigure(self.star_face,
+                                          fill="#%02x%02x%02x" % (int(174 + 55 * glow),
+                                                                   int(224 + 30 * glow), 255))
+            self.canvas.itemconfigure(self.merry,
+                                      fill="#%02x%02x%02x" % (int(199 + 45 * glow),
+                                                               int(226 + 27 * glow), 255))
+
+        self._update_drag_particles(frame_dt)
+        if self.frame_number % 4 == 0:
+            self.canvas.itemconfigure(
+                self.hud,
+                text=f"SPACE: dừng | F: pháo hoa | R: tuyết mới | {self.fps:4.1f} FPS",
+            )
+
+        render_ms = (time.perf_counter() - now) * 1000.0
+        next_delay = max(1, int(FPS_INTERVAL_MS - render_ms))
+        self.root.after(next_delay, self.tick)
+
+    def return_to_lock_screen(self) -> None:
+        if self.closing:
+            return
+        self.closing = True
+        saved_state = self._export_saved_state()
+        self.root._saved_tree_state = saved_state
+        self._close_photo_popup()
+        self._close_letter_popup()
+        self.photo_refs.clear()
+
+        for sequence in ("<space>", "<r>", "<R>", "<f>", "<F>", "<m>", "<M>", "<Escape>"):
+            self.root.unbind(sequence)
+
+        for widget in list(self.root.winfo_children()):
+            try:
+                widget.destroy()
+            except tk.TclError:
+                pass
+
+        gate = PasswordGate(self.root, saved_tree_state=saved_state)
+        self.root._password_gate = gate
+        self.root._winter_tree_app = None
+
+    def close(self) -> None:
+        self.closing = True
+        try:
+            self.root.destroy()
+        except tk.TclError:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# PASSWORD GATE
+# ---------------------------------------------------------------------------
+class PasswordGate:
+    """A simple welcome screen shown before opening the Christmas tree."""
+
+    PASSWORD = "112233"
+
+    def __init__(self, root: tk.Tk, saved_tree_state: Optional[dict[str, object]] = None) -> None:
+        self.root = root
+        self.root.title("IB ME - Mở khóa cây Noel")
+        self.root.geometry(f"{WIDTH}x{HEIGHT}")
+        self.root.resizable(False, False)
+        self.root.configure(bg="#030812")
+        for sequence in ("<space>", "<r>", "<R>", "<f>", "<F>"):
+            self.root.unbind(sequence)
+        self.password_var = tk.StringVar()
+        self.message_var = tk.StringVar(value="Nhập mật khẩu để bước vào khu vườn ánh sáng")
+        self.app: Optional[WinterTreeApp] = None
+        self.saved_tree_state: Optional[dict[str, object]] = (
+            dict(saved_tree_state) if isinstance(saved_tree_state, dict) else None
+        )
+
+        self.canvas = tk.Canvas(
+            root, width=WIDTH, height=HEIGHT, bg="#030812",
+            highlightthickness=0, bd=0,
+        )
+        self.canvas.pack(fill="both", expand=True)
+
+        bands = 48
+        for i in range(bands):
+            y0 = i * HEIGHT / bands
+            y1 = (i + 1) * HEIGHT / bands + 1
+            color = rgb_hex(mix_color(BACKGROUND_TOP, BACKGROUND_BOTTOM, i / (bands - 1)))
+            self.canvas.create_rectangle(0, y0, WIDTH, y1, fill=color, outline=color)
+
+        rnd = random.Random(2026)
+        for _ in range(145):
+            x = rnd.randint(8, WIDTH - 8)
+            y = rnd.randint(12, HEIGHT - 12)
+            r = rnd.choice((1, 1, 1.5, 2))
+            color = rnd.choice(("#507da4", "#80b5dc", "#c8eaff", "#f2fbff"))
+            self.canvas.create_oval(x-r, y-r, x+r, y+r, fill=color, outline="")
+
+        sx, sy = WIDTH // 2, 190
+        for radius, color, stipple in ((58, "#123c65", "gray25"),
+                                       (42, "#1d6192", "gray50"),
+                                       (27, "#4b9fca", "gray50")):
+            self.canvas.create_oval(sx-radius, sy-radius, sx+radius, sy+radius,
+                                    fill=color, outline="", stipple=stipple)
+        self.canvas.create_polygon(
+            *star_points(sx, sy, 34, 16), fill="#c7efff",
+            outline="#ffffff", width=2, smooth=True, splinesteps=18,
+        )
+        self.canvas.create_text(
+            sx, 258, text="IB ME  •  WINTER LIGHTS", fill="#d8f1ff",
+            font=("Segoe UI", 17, "bold"),
+        )
+        self.canvas.create_text(
+            sx, 290, text="A LITTLE CHRISTMAS MAGIC", fill="#82b9df",
+            font=("Segoe UI", 9, "bold"),
+        )
+
+        card = tk.Frame(root, bg="#0b192b", highlightthickness=1,
+                        highlightbackground="#315878", bd=0)
+        self.canvas.create_window(WIDTH // 2, 490, window=card, width=430, height=250)
+
+        tk.Label(
+            card, text="MỞ KHÓA CÂY NOEL", bg="#0b192b", fg="#e8f7ff",
+            font=("Segoe UI", 16, "bold"),
+        ).pack(pady=(24, 6))
+        tk.Label(
+            card, text="Nhập mật khẩu để vào không gian Giáng Sinh",
+            bg="#0b192b", fg="#9bbbd4", font=("Segoe UI", 9),
+        ).pack(pady=(0, 18))
+
+        self.entry = tk.Entry(
+            card, textvariable=self.password_var, show="•",
+            bg="#10243a", fg="#f3faff", insertbackground="#ffffff",
+            relief="flat", justify="center", font=("Segoe UI", 18, "bold"),
+            highlightthickness=1, highlightbackground="#315878",
+            highlightcolor="#9edcff",
+        )
+        self.entry.pack(padx=35, fill="x", ipady=10)
+        self.entry.bind("<Return>", self.try_unlock)
+
+        self.message_label = tk.Label(
+            card, textvariable=self.message_var, bg="#0b192b", fg="#8fb8d8",
+            font=("Segoe UI", 9),
+        )
+        self.message_label.pack(pady=(10, 8))
+
+        self.unlock_button = tk.Button(
+            card, text="VÀO CÂY NOEL", command=self.try_unlock,
+            bg="#c7eaff", fg="#0a1b2e", activebackground="#e3f5ff",
+            activeforeground="#0a1b2e", relief="flat", bd=0,
+            font=("Segoe UI", 10, "bold"), cursor="hand2",
+        )
+        self.unlock_button.pack(padx=35, fill="x", ipady=9)
+
+        tk.Label(
+            root, text="✦  Chúc bạn có một mùa Giáng Sinh an lành  ✦",
+            bg="#030812", fg="#789bb9", font=("Segoe UI", 9),
+        ).place(relx=0.5, rely=0.94, anchor="center")
+
+        self.root.bind("<Escape>", lambda _event: self.root.destroy())
+        self.root.protocol("WM_DELETE_WINDOW", self.root.destroy)
+        self.entry.focus_set()
+
+    def try_unlock(self, _event=None) -> None:
+        if self.password_var.get() == self.PASSWORD:
+            self.root.unbind("<Escape>")
+            saved_state = self.saved_tree_state or getattr(self.root, "_saved_tree_state", None)
+            for widget in self.root.winfo_children():
+                widget.destroy()
+            self.app = WinterTreeApp(self.root)
+            self.root._winter_tree_app = self.app
+            if isinstance(saved_state, dict):
+                self.root._saved_tree_state = dict(saved_state)
+                self.app._apply_saved_state(saved_state, replay_intro=False)
+        else:
+            self.message_var.set("Sai mật khẩu. Hãy thử lại nhé!")
+            self.message_label.configure(fg="#ff9aa8")
+            self.password_var.set("")
+            self.entry.focus_set()
+
+
+# ---------------------------------------------------------------------------
+# ENTRY POINT
+# ---------------------------------------------------------------------------
+def main() -> None:
+    root = tk.Tk()
+    gate = PasswordGate(root)
+    root._password_gate = gate
+
+    if "--smoke-test" in sys.argv:
+        gate.password_var.set(PasswordGate.PASSWORD)
+        root.after(100, gate.try_unlock)
+        root.after(4200, lambda: getattr(root, "_winter_tree_app", None).close()
+                   if getattr(root, "_winter_tree_app", None) is not None else root.destroy())
+
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
